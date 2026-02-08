@@ -1,11 +1,10 @@
 import uuid
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
-from typing import Dict
 
-from app.api.schemas.crawl import CrawlRequest, CrawlStatusResponse, FlowResult
+from app.api.schemas.crawl import CrawlRequest, CrawlStatusResponse
+from app.api.schemas.flow import FlowResult
 from app.api.dependencies import get_crawl_service
-from app.crawler.crawl_service import crawl_site
 from app.jobs.job_service import CrawlJobService
 from app.jobs.status import JobStatus
 

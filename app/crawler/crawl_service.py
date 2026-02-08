@@ -2,102 +2,147 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from typing import List, Set, Tuple, Optional
+from typing import Dict, List, Set, Tuple, Optional
 from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 
-from .auth import  AuthProvider, NoAuthProvider
+from .auth import AuthProvider, NoAuthProvider
+from .link_classifier import extract_classified_links, LinkInfo
+from app.common.logger import get_logger
+
+logger = get_logger(__name__)
 
 
 @dataclass(slots=True)
 class CrawlConfig:
-    start_url:str
-    max_depth:int = 1
+    start_url: str
+    max_depth: int = 5
     page_limit: int = 10
     auth_provider: Optional[AuthProvider] = None
-    request_timeout: int  = 10
+    request_timeout: int = 10
+    include_nav_links: bool = False  # If True, include all links (not just content)
+
 
 @dataclass(slots=True)
 class PageSnapshot:
-    url:str
-    links: List[str]
+    """Snapshot of a crawled page with extracted metadata."""
+    url: str
+    links: List[str]  # Content links (navigation filtered out)
+    title: Optional[str] = None
+    depth: int = 0
+    all_links: Optional[List[str]] = None  # All links including navigation
+
 
 def _normalize_url(url: str) -> str:
     parsed = urlparse(url)
     path = parsed.path.rstrip("/") or "/"
     return f"{parsed.scheme}://{parsed.netloc}{path}"
-    
+
 
 def _is_internal(base: str, target: str) -> bool:
     return urlparse(base).netloc == urlparse(target).netloc
 
 
 class CrawlerEngine:
-    def __init__(self,config: CrawlConfig):
+    def __init__(self, config: CrawlConfig):
         self.config = config
         self.start_url = _normalize_url(config.start_url)
         self.auth: AuthProvider = config.auth_provider or NoAuthProvider()
 
         self._visited: Set[str] = set()
         self._snapshots: List[PageSnapshot] = []
-        self._edges: Set[Tuple[str,str]] = set()
+        self._edges: Set[Tuple[str, str]] = set()
 
-    def run(self)-> Tuple[List[PageSnapshot], List[Tuple[str,str]],str]:
-        queue = deque([(self.start_url,0)])
+    def run(self) -> Tuple[List[PageSnapshot], List[Tuple[str, str]], str]:
+        """Execute crawl and return snapshots, edges, and start URL."""
+        logger.info(f"Starting crawl from {self.start_url} (max_depth={self.config.max_depth}, page_limit={self.config.page_limit})")
+        queue = deque([(self.start_url, 0)])
         self._visited.add(self.start_url)
 
         while queue and len(self._snapshots) < self.config.page_limit:
             current_url, depth = queue.popleft()
+            logger.debug(f"Crawling: {current_url} (depth={depth})")
 
-            links = self._fetch_internal_links(current_url)
-            self._snapshots.append(PageSnapshot(url=current_url, links=links))
+            content_links, all_links, title = self._fetch_page_data(current_url)
+            
+            # Include all links in the flow - pipeline will mark global nav
+            # content_links is preserved for potential future use/filtering
+            self._snapshots.append(
+                PageSnapshot(
+                    url=current_url, 
+                    links=all_links,  # All internal links for flow
+                    title=title, 
+                    depth=depth,
+                    all_links=all_links,
+                )
+            )
+            logger.debug(f"Found {len(all_links)} links on {current_url}")
 
-            if depth > self.config.max_depth:
+            if depth >= self.config.max_depth:
                 continue
 
-            for link in links:
+            # Queue all links for crawling - global nav detection happens in pipeline
+            for link in all_links:
                 if link not in self._visited:
                     self._visited.add(link)
-                    queue.append((link, depth +1))
-                
+                    queue.append((link, depth + 1))
+
                 self._edges.add((current_url, link))
 
+        logger.info(f"Crawl complete: {len(self._snapshots)} pages, {len(self._edges)} edges")
         return self._snapshots, sorted(self._edges), self.start_url
 
     def _build_request_kwargs(self) -> Dict:
-        kwargs: Dict = {"timeout":self.config.request_timeout}
-
+        kwargs: Dict = {"timeout": self.config.request_timeout}
         self.auth.apply(kwargs)
-        
         return kwargs
 
-    def _fetch_internal_links(self,url: str) -> List[str]:
-        # TODO: maybe validate url here as well
+    def _fetch_page_data(self, url: str) -> Tuple[List[str], List[str], Optional[str]]:
+        """
+        Fetch page content and extract classified links and title.
+        
+        Returns:
+            Tuple of (content_links, all_links, page_title)
+            - content_links: Links from main content areas (no nav/header/footer)
+            - all_links: All internal links including navigation
+            - page_title: Page title or None
+        """
         try:
             resp = requests.get(url, **self._build_request_kwargs())
             resp.raise_for_status()
         except Exception as e:
             print(f"error fetching {url} :: {e}")
-            return []
+            return [], [], None
 
         soup = BeautifulSoup(resp.text, "html.parser")
 
-        discovered: Set[str] = set()
+        # Extract page title
+        title_tag = soup.find("title")
+        title = title_tag.get_text(strip=True) if title_tag else None
 
-        for tag in soup.find_all("a",href=True):
-            absolute = _normalize_url(urljoin(url, tag["href"]))
+        # Extract and classify all links
+        classified_links = extract_classified_links(soup, url)
+        
+        # Filter and normalize
+        content_links: Set[str] = set()
+        all_links: Set[str] = set()
+        
+        for link_info in classified_links:
+            try:
+                absolute = _normalize_url(urljoin(url, link_info.url))
+                if _is_internal(self.start_url, absolute):
+                    all_links.add(absolute)
+                    if link_info.is_content_link:
+                        content_links.add(absolute)
+            except Exception:
+                # Skip malformed URLs
+                continue
 
-            if _is_internal(self.start_url, absolute):
-                discovered.add(absolute)
-
-        return sorted(discovered)
+        return sorted(content_links), sorted(all_links), title
 
 
 def crawl_site(config: CrawlConfig):
     engine = CrawlerEngine(config)
     return engine.run()
-
-    
-        

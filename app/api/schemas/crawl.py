@@ -1,6 +1,6 @@
 from pydantic import Field
 from pydantic import BaseModel, HttpUrl
-from typing import Optional, List, Literal, Union
+from typing import Optional, Literal, Union
 
 # Auth Schemes
 
@@ -37,7 +37,7 @@ AuthScheme = Union[NoAuth, BasicAuth, BearerAuth, HeaderAuth]
 
 class CrawlRequest(BaseModel):
     start_url: HttpUrl
-    max_depth: int = 1
+    max_depth: int = 5
     page_limit: int = 10
     auth: Optional[AuthScheme] = Field(
         default=None,
@@ -50,12 +50,3 @@ class CrawlStatusResponse(BaseModel):
     job_id: str
     status: crawl_status
     error: Optional[str] = None
-
-class FlowResult(BaseModel):
-    nodes: List[str]
-    edges: List[List[str]]
-    global_navigation_removed: List[str]
-    paths: List[List[str]]
-    dead_ends: List[str]
-    
-    
