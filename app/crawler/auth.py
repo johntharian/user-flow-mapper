@@ -117,8 +117,8 @@ def build_auth_provider(auth_config: Optional[Dict]) -> AuthProvider:
 
     if auth_type == "header":
         return HeaderAuthProvider(
-            header_name=auth_config["header_name"],
-            header_value=auth_config["header_value"],
+            header_name=auth_config["name"],
+            header_value=auth_config["value"],
         )
 
     raise ValueError(f"Unknown auth type: {auth_type}")

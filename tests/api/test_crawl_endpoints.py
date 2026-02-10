@@ -120,7 +120,7 @@ class TestCrawlEndpoints(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
 
     @patch("app.api.routers.crawl.BackgroundTasks.add_task")
-    def test_get_result_for_pending_job_returns_400(self):
+    def test_get_result_for_pending_job_returns_400(self, mock_add_task):
         """GET /crawl/{job_id}/result for non-completed job should return 400."""
         # Create a job (won't run because add_task is mocked)
         create_resp = self.client.post("/crawl", json={
