@@ -1,3 +1,17 @@
+"""
+Crawl job service (application layer).
+
+Orchestrates the full lifecycle of a crawl job:
+1. Create a pending job and return its ID to the caller.
+2. Execute crawl + analysis in a background thread.
+3. Transform results and store them on the job for later retrieval.
+
+Two analysis pipelines are available:
+- LLM pipeline (run_job_with_llm): Uses Gemini for semantic user-flow detection.
+
+Currently the API exclusively uses the LLM pipeline.
+"""
+
 from __future__ import annotations
 
 import uuid
@@ -5,8 +19,10 @@ from typing import Optional, Any
 
 from app.crawler.crawl_service import crawl_site, CrawlConfig
 from app.crawler.auth import build_auth_provider
-from app.core.pipeline import compute_flow
-from app.core.transformers import flow_graph_to_api_response, flow_result_to_dict
+from app.core.transformers import (
+    llm_result_to_api_response,
+    user_flow_result_to_dict,
+)
 from app.common.logger import get_logger
 from .jobs import Job
 from .repository import JobRepository
@@ -16,8 +32,14 @@ logger = get_logger(__name__)
 
 
 class CrawlJobService:
-    """Service for managing crawl job lifecycle."""
-    
+    """
+    Service for managing crawl job lifecycle.
+
+    Acts as the coordination layer between the API, crawler, analysis
+    pipelines, and job persistence. Each public method corresponds to
+    a distinct phase of the job lifecycle.
+    """
+
     def __init__(self, repo: JobRepository):
         self.repo = repo
 
@@ -34,17 +56,20 @@ class CrawlJobService:
 
     def run_job(self, job_id: str, crawl_config: Any) -> None:
         """
-        Execute the crawl job in the background.
+        Execute crawl job with LLM-based intent classification.
         
-        Transforms crawler output through the pipeline and stores
-        the structured flow result.
+        Uses configured LLM to analyze page content and
+        produce semantic user flows with classified intents.
         """
+        from app.llm import GeminiProvider
+        from app.core.llm_pipeline import run_llm_analysis
+        
         job = self.repo.get(job_id)
         if not job:
             raise ValueError(f"Job {job_id} not found")
 
         try:
-            logger.info(f"Starting job {job_id} for {crawl_config.start_url}")
+            logger.info(f"Starting LLM job {job_id} for {crawl_config.start_url}")
             job.mark_running()
             self.repo.update(job)
 
@@ -62,20 +87,34 @@ class CrawlJobService:
 
             # Execute crawl
             snapshots, edges, start_url = crawl_site(config)
+            logger.info(f"Crawled {len(snapshots)} pages, analyzing with LLM...")
 
-            # Transform to structured flow graph
-            flow_graph = compute_flow(start_url, snapshots, edges)
-            logger.info(f"Job {job_id} completed: {len(flow_graph.nodes)} nodes, {len(flow_graph.edges)} edges")
+            # Initialize LLM provider
+            llm_provider = GeminiProvider()
+            
+            # Run LLM analysis
+            analysis_result, global_nav = run_llm_analysis(
+                snapshots=snapshots,
+                start_url=start_url,
+                llm_provider=llm_provider,
+            )
+            
+            logger.info(f"LLM job {job_id} completed: {len(analysis_result.user_flows)} flows detected")
 
             # Convert to API response and serialize
-            api_response = flow_graph_to_api_response(flow_graph)
-            result_dict = flow_result_to_dict(api_response)
+            api_response = llm_result_to_api_response(
+                analysis_result=analysis_result,
+                start_url=start_url,
+                total_pages=len(snapshots),
+                global_nav=global_nav,
+            )
+            result_dict = user_flow_result_to_dict(api_response)
 
             job.mark_completed(result_dict)
             self.repo.update(job)
 
         except Exception as e:
-            logger.error(f"Job {job_id} failed: {e}", exc_info=True)
+            logger.error(f"LLM job {job_id} failed: {e}", exc_info=True)
             job.mark_failed(str(e))
             self.repo.update(job)
 

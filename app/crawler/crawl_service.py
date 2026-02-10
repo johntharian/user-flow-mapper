@@ -1,3 +1,12 @@
+"""
+Crawler engine using synchronous requests with BFS traversal.
+
+Design trade-offs:
+- Uses synchronous `requests` library instead of async (aiohttp/httpx).
+  This keeps the implementation simple and debuggable.
+- No rate limiting or robots.txt parsing is implemented.
+"""
+
 from __future__ import annotations
 
 from collections import deque
@@ -17,12 +26,24 @@ logger = get_logger(__name__)
 
 @dataclass(slots=True)
 class CrawlConfig:
+    """
+    Configuration for a crawl job.
+
+    Attributes:
+        start_url: Entry point URL to begin crawling from.
+        max_depth: Maximum BFS depth from start_url (0 = start page only).
+        page_limit: Stop after crawling this many pages.
+        auth_provider: Authentication strategy for requests (None = no auth).
+        request_timeout: Per-request timeout in seconds.
+        include_nav_links: If True, every link counts; if False, only
+                          content links are used for flow analysis.
+    """
     start_url: str
     max_depth: int = 5
     page_limit: int = 10
     auth_provider: Optional[AuthProvider] = None
     request_timeout: int = 10
-    include_nav_links: bool = False  # If True, include all links (not just content)
+    include_nav_links: bool = False
 
 
 @dataclass(slots=True)
@@ -33,31 +54,56 @@ class PageSnapshot:
     title: Optional[str] = None
     depth: int = 0
     all_links: Optional[List[str]] = None  # All links including navigation
+    html: Optional[str] = None  # Raw HTML for LLM content extraction
 
 
 def _normalize_url(url: str) -> str:
+    """
+    Normalize a URL by stripping trailing slashes and query/fragment.
+
+    Examples:
+        https://example.com/about/ → https://example.com/about
+        https://example.com        → https://example.com/
+    """
     parsed = urlparse(url)
     path = parsed.path.rstrip("/") or "/"
     return f"{parsed.scheme}://{parsed.netloc}{path}"
 
 
 def _is_internal(base: str, target: str) -> bool:
+    """Check if target URL belongs to the same domain as base URL."""
     return urlparse(base).netloc == urlparse(target).netloc
 
 
 class CrawlerEngine:
+    """
+    BFS-based web crawler.
+
+    Crawls a site starting from a given URL, collecting page snapshots
+    (title, links, HTML) and edge relationships. Stops when max_depth
+    or page_limit is reached.
+
+    Navigation vs content links are classified per page, but ALL internal
+    links are followed during crawling. The downstream pipeline decides
+    which links to filter via global navigation detection.
+    """
+
     def __init__(self, config: CrawlConfig):
         self.config = config
         self.start_url = _normalize_url(config.start_url)
         self.auth: AuthProvider = config.auth_provider or NoAuthProvider()
 
-        self._visited: Set[str] = set()
-        self._snapshots: List[PageSnapshot] = []
-        self._edges: Set[Tuple[str, str]] = set()
+        self._visited: Set[str] = set()                # URLs already queued/crawled
+        self._snapshots: List[PageSnapshot] = []       # Crawled page data
+        self._edges: Set[Tuple[str, str]] = set()      # (source_url, target_url) pairs
 
     def run(self) -> Tuple[List[PageSnapshot], List[Tuple[str, str]], str]:
-        """Execute crawl and return snapshots, edges, and start URL."""
-        logger.info(f"Starting crawl from {self.start_url} (max_depth={self.config.max_depth}, page_limit={self.config.page_limit})")
+        """
+        Execute BFS crawl and return collected data.
+
+        Returns:
+            Tuple of (snapshots, sorted_edges, start_url).
+        """
         queue = deque([(self.start_url, 0)])
         self._visited.add(self.start_url)
 
@@ -65,7 +111,7 @@ class CrawlerEngine:
             current_url, depth = queue.popleft()
             logger.debug(f"Crawling: {current_url} (depth={depth})")
 
-            content_links, all_links, title = self._fetch_page_data(current_url)
+            content_links, all_links, title, html = self._fetch_page_data(current_url)
             
             # Include all links in the flow - pipeline will mark global nav
             # content_links is preserved for potential future use/filtering
@@ -76,6 +122,7 @@ class CrawlerEngine:
                     title=title, 
                     depth=depth,
                     all_links=all_links,
+                    html=html,
                 )
             )
             logger.debug(f"Found {len(all_links)} links on {current_url}")
@@ -95,28 +142,31 @@ class CrawlerEngine:
         return self._snapshots, sorted(self._edges), self.start_url
 
     def _build_request_kwargs(self) -> Dict:
+        """Build keyword args for requests.get(), applying auth headers."""
         kwargs: Dict = {"timeout": self.config.request_timeout}
         self.auth.apply(kwargs)
         return kwargs
 
-    def _fetch_page_data(self, url: str) -> Tuple[List[str], List[str], Optional[str]]:
+    def _fetch_page_data(self, url: str) -> Tuple[List[str], List[str], Optional[str], Optional[str]]:
         """
         Fetch page content and extract classified links and title.
         
         Returns:
-            Tuple of (content_links, all_links, page_title)
+            Tuple of (content_links, all_links, page_title, html)
             - content_links: Links from main content areas (no nav/header/footer)
             - all_links: All internal links including navigation
             - page_title: Page title or None
+            - html: Raw HTML content for LLM analysis
         """
         try:
             resp = requests.get(url, **self._build_request_kwargs())
             resp.raise_for_status()
         except Exception as e:
-            print(f"error fetching {url} :: {e}")
-            return [], [], None
+            logger.error(f"Failed to fetch {url}: {e}")
+            return [], [], None, None
 
-        soup = BeautifulSoup(resp.text, "html.parser")
+        html = resp.text
+        soup = BeautifulSoup(html, "html.parser")
 
         # Extract page title
         title_tag = soup.find("title")
@@ -140,9 +190,15 @@ class CrawlerEngine:
                 # Skip malformed URLs
                 continue
 
-        return sorted(content_links), sorted(all_links), title
+        return sorted(content_links), sorted(all_links), title, html
 
 
 def crawl_site(config: CrawlConfig):
+    """
+    Convenience function to crawl a site with the given config.
+
+    Creates a CrawlerEngine, runs the crawl, and returns the results.
+    This is the public entry point used by job_service.
+    """
     engine = CrawlerEngine(config)
     return engine.run()
