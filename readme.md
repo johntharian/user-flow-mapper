@@ -400,6 +400,10 @@ SmartFlowExtractor/
 # Clone and install
 git clone https://github.com/johntharian/user-flow-mapper.git
 cd user-flow-mapper
+# Set up virtual env
+python -m venv .venv
+source .venv/bin/activate
+
 pip install -r requirements.txt
 
 # Set your Gemini API key
