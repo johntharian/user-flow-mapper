@@ -29,6 +29,9 @@ The system operates as a three-stage pipeline triggered by a single API call:
 POST /crawl  →  Crawl  →  Extract  →  Analyze (LLM)  →  GET /crawl/{id}/result
 ```
 
+<video src="docs/assets/demo.mp4" controls="controls" style="max-width: 100%;">
+</video>
+
 1. **Crawl** — BFS traversal of the target site, collecting HTML snapshots and link relationships.
 2. **Extract** — Parse raw HTML into structured page summaries (headings, forms, buttons, links with semantic locations).
 3. **Analyze** — Send structured data to an LLM, which identifies user flows as sequences of intent-driven steps.
